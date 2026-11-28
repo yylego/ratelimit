@@ -13,7 +13,7 @@ func TestLimiter_Allow(t *testing.T) {
 	lm := NewLimiter(100)
 
 	accepted := 0
-	for i := 0; i < 200; i++ {
+	for range 200 {
 		if lm.Allow() {
 			accepted++
 		}
@@ -24,7 +24,7 @@ func TestLimiter_Allow(t *testing.T) {
 func TestLimiter_SlidingWindowResets(t *testing.T) {
 	lm := NewLimiter(10)
 
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		require.True(t, lm.Allow())
 	}
 	require.False(t, lm.Allow())
@@ -34,20 +34,30 @@ func TestLimiter_SlidingWindowResets(t *testing.T) {
 	require.True(t, lm.Allow())
 }
 
+// TestNewLimiterWithWindow checks a custom window: 2 requests within 50ms, then room again once it slides past
+// TestNewLimiterWithWindow 检查自定义窗口：50 毫秒内只放行 2 次，窗口滑过去之后重新放行
+func TestNewLimiterWithWindow(t *testing.T) {
+	lm := NewLimiterWithWindow(2, 50*time.Millisecond)
+	require.True(t, lm.Allow())
+	require.True(t, lm.Allow())
+	require.False(t, lm.Allow())
+
+	time.Sleep(80 * time.Millisecond)
+	require.True(t, lm.Allow())
+}
+
 func TestGroup_SingleKeyOverLimit(t *testing.T) {
 	gp := NewGroup(1000, time.Second)
 
 	var accepted atomic.Int64
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 2000; i++ {
+	wg.Go(func() {
+		for range 2000 {
 			if gp.Allow("hot_name") {
 				accepted.Add(1)
 			}
 		}
-	}()
+	})
 	wg.Wait()
 
 	t.Log("accepted:", accepted.Load())
@@ -64,7 +74,7 @@ func TestGroup_MultiKeyIsolation(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 1000; i++ {
+		for range 1000 {
 			if gp.Allow("name_a") {
 				acceptedA.Add(1)
 			}
@@ -72,7 +82,7 @@ func TestGroup_MultiKeyIsolation(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 1000; i++ {
+		for range 1000 {
 			if gp.Allow("name_b") {
 				acceptedB.Add(1)
 			}
@@ -101,7 +111,7 @@ func TestGroup_AutoEviction(t *testing.T) {
 
 	time.Sleep(200 * time.Millisecond)
 
-	// trigger eviction via Allow on a different key
+	// Allow on a distinct name starts eviction
 	gp.Allow("ping")
 
 	gp.mu.Lock()

@@ -1,13 +1,17 @@
+<!-- TEMPLATE (EN) BEGIN: BADGES -->
+
 [![GitHub Workflow Status (branch)](https://img.shields.io/github/actions/workflow/status/yylego/ratelimit/release.yml?branch=main&label=BUILD)](https://github.com/yylego/ratelimit/actions/workflows/release.yml?query=branch%3Amain)
 [![GoDoc](https://pkg.go.dev/badge/github.com/yylego/ratelimit)](https://pkg.go.dev/github.com/yylego/ratelimit)
 [![Coverage Status](https://img.shields.io/coveralls/github/yylego/ratelimit/main.svg)](https://coveralls.io/github/yylego/ratelimit?branch=main)
-[![Supported Go Versions](https://img.shields.io/badge/Go-1.22+-lightgrey.svg)](https://go.dev/)
+[![Supported Go Versions](https://img.shields.io/badge/Go-1.25%2B-lightgrey.svg)](https://go.dev/)
 [![GitHub Release](https://img.shields.io/github/release/yylego/ratelimit.svg)](https://github.com/yylego/ratelimit/releases)
 [![Go Report Card](https://goreportcard.com/badge/github.com/yylego/ratelimit)](https://goreportcard.com/report/github.com/yylego/ratelimit)
 
+<!-- TEMPLATE (EN) CLOSE: BADGES -->
+
 # ratelimit
 
-In-process rate limiter with per-key independent throttling.
+In-process rate limits with independent request groups.
 
 ---
 
@@ -17,16 +21,17 @@ In-process rate limiter with per-key independent throttling.
 
 [中文说明](README.zh.md)
 
-<!-- TEMPLATE (EN) END: LANGUAGE NAVIGATION -->
+<!-- TEMPLATE (EN) CLOSE: LANGUAGE NAVIGATION -->
 
 ## Features
 
 - **Sliding Window**: Counts requests within a configurable window, precise QPS enforcement
-- **Per-Key Isolation**: Each key gets its own independent limiter, no cross-contamination
+- **Independent Limits**: Each request name has its own rate limit
 - **Auto Eviction**: Idle keys are cleaned up to prevent unbounded RAM usage
-- **Batch Sweep**: Configurable max evictions per sweep via `SetSweepBatch`
+- **Batch Sweep**: `SetSweepBatch` caps the nodes evicted in one sweep
+- **Key Reset and Cap**: `Delete` drops one key's count; `SetMaxKeys` caps the tracked keys
 - **Background Sweep**: Goroutine-based sweep via `StartSweepGoroutine` / `CloseSweepGoroutine`
-- **Concurrence Safe**: Mutex on key map + heap, independent mutex on each limiter instance
+- **Concurrent Access**: A mutex protects the map and heap; each limit has its own mutex
 
 ## Installation
 
@@ -41,11 +46,12 @@ package main
 
 import (
     "fmt"
+    "time"
     "github.com/yylego/ratelimit"
 )
 
 func main() {
-    // create a group: 1000 requests per second per key
+    // each request name permits 1000 requests within one second
     gp := ratelimit.NewGroup(1000, time.Second)
 
     // check if request is allowed
@@ -55,7 +61,7 @@ func main() {
         fmt.Println("rate limited")
     }
 
-    // custom window: 100 requests per minute per key
+    // each request name permits 100 requests within one minute
     gp2 := ratelimit.NewGroup(100, time.Minute)
     gp2.Allow("some_name")
 }
@@ -67,7 +73,7 @@ func main() {
 
 Each `Limiter` maintains a sorted slice of request timestamps (nanoseconds). On each `Allow()`:
 
-1. Binary search to trim entries outside the configured window
+1. Find the first timestamp within the window via `sort.Search`, then trim expired entries
 2. Check if count < threshold
 3. Append current timestamp if within limit
 
@@ -75,32 +81,42 @@ Each `Limiter` maintains a sorted slice of request timestamps (nanoseconds). On 
 
 Idle keys are evicted via min-heap. Two modes:
 
-- **Inline mode** (default): On each `Allow()` call, the heap top is checked and expired keys are removed, up to `sweepBatch` at a time
-- **Background mode**: Call `StartSweepGoroutine(tick)` to launch a dedicated goroutine that sweeps on a fixed tick. `Allow()` skips inline sweep in this mode. Call `CloseSweepGoroutine()` to close and switch back
+- **Inline mode** (default): `Allow()` checks the heap top and removes expired nodes, up to `sweepBatch` at a time
+- **Background mode**: `StartSweepGoroutine(tick)` launches a dedicated goroutine that sweeps on a fixed tick. `Allow()` skips inline sweep in this mode. `CloseSweepGoroutine()` stops it and switches back
+
+Each background run retains its own stop channel, so restarting sweep does not attach an old goroutine to the new run. `StartSweepGoroutine` returns an error when tick <= 0; a positive tick starts sweep, and starting an active sweep again succeeds without changing it.
 
 Map and heap are 1:1, no duplicate nodes.
 
+### Key Reset and Cap
+
+`Delete(key)` drops the key's count, so its next request starts over, e.g. once a password reset proves the account owner. `SetMaxKeys(n)` caps the tracked keys: once full, a new key is rejected and existing keys keep counting. The cap never evicts old keys, since evicting would let a flood of new names push out a key under limit. In inline mode expired keys are swept before a new key is judged; in background mode they keep their slots until the next tick sweeps them. Zero or a negative n means no cap, the default.
+
 ### Concurrence
 
-- `Group` mutex is held to access the key map and heap, then released before `Limiter.Allow()`
-- Each `Limiter` uses its own `sync.Mutex` — different keys are rate-checked in true concurrence
+- `Group` holds its mutex while accessing the map and heap, then releases it and calls `Limiter.Allow()`
+- Each `Limiter` uses its own `sync.Mutex` — rate checks on distinct names can run at the same time
 
 ## API
 
-| Type      | Method                                    | Description                                   |
-| --------- | ----------------------------------------- | --------------------------------------------- |
-| `Group`   | `NewGroup(threshold, window)`             | Create per-key limiter group                  |
-| `Group`   | `Allow(key) bool`                         | Check if request is within limit              |
-| `Group`   | `SetSweepBatch(n)`                        | Set max evictions per sweep                   |
-| `Group`   | `StartSweepGoroutine(tick)`               | Start background sweep goroutine              |
-| `Group`   | `CloseSweepGoroutine()`                   | Close background sweep, switch back to inline |
-| `Limiter` | `NewLimiter(threshold)`                   | Create single-key limiter (1s window)         |
-| `Limiter` | `NewLimiterWithWindow(threshold, window)` | Create single-key limiter (custom window)     |
-| `Limiter` | `Allow() bool`                            | Check if request is within limit              |
+| Type      | Method                                    | Description                                    |
+| --------- | ----------------------------------------- | ---------------------------------------------- |
+| `Group`   | `NewGroup(threshold, window)`             | Create independent rate limits                 |
+| `Group`   | `Allow(key) bool`                         | Check if request is within limit               |
+| `Group`   | `SetSweepBatch(n)`                        | Cap evictions in one sweep                     |
+| `Group`   | `SetMaxKeys(n)`                           | Cap tracked keys, rejecting new keys once full |
+| `Group`   | `Delete(key)`                             | Drop one key's count                           |
+| `Group`   | `KeysCount() int`                         | Count tracked keys                             |
+| `Group`   | `StartSweepGoroutine(tick) error`         | Start background sweep with a positive tick    |
+| `Group`   | `CloseSweepGoroutine()`                   | Close background sweep, switch back to inline  |
+| `Limiter` | `NewLimiter(threshold)`                   | Create a rate limit (1s window)                |
+| `Limiter` | `NewLimiterWithWindow(threshold, window)` | Create a rate limit (custom window)            |
+| `Limiter` | `Allow() bool`                            | Check if request is within limit               |
 
 ---
 
 <!-- TEMPLATE (EN) BEGIN: STANDARD PROJECT FOOTER -->
+<!-- VERSION 2025-11-25 03:52:28.131064 +0000 UTC -->
 
 ## 📄 License
 
@@ -157,4 +173,4 @@ Welcome to contribute to this project via submitting merge requests and reportin
 
 **Have Fun Coding with this package!** 🎉🎉🎉
 
-<!-- TEMPLATE (EN) END: STANDARD PROJECT FOOTER -->
+<!-- TEMPLATE (EN) CLOSE: STANDARD PROJECT FOOTER -->

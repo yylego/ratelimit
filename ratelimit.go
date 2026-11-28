@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// Limiter is a sliding window rate limiter for a single key
+// Limiter tracks accepted requests within a sliding time window
 // Counts requests in the configured time window and rejects when exceeding the threshold
 type Limiter struct {
 	timestamps []int64
@@ -15,12 +15,12 @@ type Limiter struct {
 	windowNano int64
 }
 
-// NewLimiter creates a single-key limiter with the given threshold and 1-second window
+// NewLimiter creates a rate limit with the given threshold and a 1-second window
 func NewLimiter(threshold int) *Limiter {
 	return NewLimiterWithWindow(threshold, time.Second)
 }
 
-// NewLimiterWithWindow creates a single-key limiter with custom threshold and window duration
+// NewLimiterWithWindow creates a rate limit with a custom threshold and window duration
 func NewLimiterWithWindow(threshold int, window time.Duration) *Limiter {
 	return &Limiter{
 		timestamps: make([]int64, 0),
@@ -38,7 +38,7 @@ func (lm *Limiter) Allow() bool {
 	now := time.Now().UnixNano()
 	cutoff := now - lm.windowNano
 
-	// trim expired entries using binary search
+	// Find the first unexpired timestamp in the sorted slice
 	idx := sort.Search(len(lm.timestamps), func(i int) bool { return lm.timestamps[i] >= cutoff })
 	if idx == len(lm.timestamps) {
 		lm.timestamps = lm.timestamps[:0]

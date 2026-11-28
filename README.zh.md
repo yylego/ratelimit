@@ -1,9 +1,13 @@
+<!-- TEMPLATE (ZH) BEGIN: BADGES -->
+
 [![GitHub Workflow Status (branch)](https://img.shields.io/github/actions/workflow/status/yylego/ratelimit/release.yml?branch=main&label=BUILD)](https://github.com/yylego/ratelimit/actions/workflows/release.yml?query=branch%3Amain)
 [![GoDoc](https://pkg.go.dev/badge/github.com/yylego/ratelimit)](https://pkg.go.dev/github.com/yylego/ratelimit)
 [![Coverage Status](https://img.shields.io/coveralls/github/yylego/ratelimit/main.svg)](https://coveralls.io/github/yylego/ratelimit?branch=main)
-[![Supported Go Versions](https://img.shields.io/badge/Go-1.22+-lightgrey.svg)](https://go.dev/)
+[![Supported Go Versions](https://img.shields.io/badge/Go-1.25%2B-lightgrey.svg)](https://go.dev/)
 [![GitHub Release](https://img.shields.io/github/release/yylego/ratelimit.svg)](https://github.com/yylego/ratelimit/releases)
 [![Go Report Card](https://goreportcard.com/badge/github.com/yylego/ratelimit)](https://goreportcard.com/report/github.com/yylego/ratelimit)
+
+<!-- TEMPLATE (ZH) CLOSE: BADGES -->
 
 # ratelimit
 
@@ -17,7 +21,7 @@
 
 [ENGLISH README](README.md)
 
-<!-- TEMPLATE (ZH) END: LANGUAGE NAVIGATION -->
+<!-- TEMPLATE (ZH) CLOSE: LANGUAGE NAVIGATION -->
 
 ## 功能特性
 
@@ -25,6 +29,7 @@
 - **按 Key 隔离**：每个 Key 独立限流，互不干扰
 - **自动淘汰**：空闲 Key 自动清理，防止内存无限增长
 - **批量清扫**：通过 `SetSweepBatch` 配置每次清扫的最大淘汰数
+- **清除与上限**：`Delete` 清掉单个 Key 的计数，`SetMaxKeys` 限制同时跟踪的 Key 数
 - **后台清扫**：通过 `StartSweepGoroutine` / `CloseSweepGoroutine` 启用协程清扫
 - **并发安全**：Key 映射表和堆使用互斥锁，每个限流器独立互斥锁
 
@@ -41,6 +46,7 @@ package main
 
 import (
     "fmt"
+    "time"
     "github.com/yylego/ratelimit"
 )
 
@@ -78,7 +84,13 @@ func main() {
 - **内联模式**（默认）：每次 `Allow()` 调用时检查堆顶，移除过期 Key，每次最多淘汰 `sweepBatch` 个
 - **后台模式**：调用 `StartSweepGoroutine(tick)` 启动专用协程定时清扫。此模式下 `Allow()` 跳过内联清扫。调用 `CloseSweepGoroutine()` 关闭并切回内联模式
 
+每次启动的后台清理都持有独立的停止信号，重新启动时旧协程不会接到新协程的信号上。`StartSweepGoroutine` 在间隔不大于零时返回错误；正间隔启动清理，清理已启动时再次调用则成功返回，保持当前状态。
+
 Map 和堆 1:1 对应，无重复节点。
+
+### 清除与上限
+
+`Delete(key)` 清掉这个 Key 的计数，它的下一次请求重新开始计数，例如重置密码成功、证明是账号本人之后。`SetMaxKeys(n)` 限制同时跟踪的 Key 数：满了以后新 Key 一律拒绝，旧 Key 照常计数。上限不会挤掉旧 Key：挤掉的话，换一批新名字就能把正在受限的 Key 冲掉，让限流失效。内联模式下，判断新 Key 前会先清掉过期的 Key；后台模式下，过期的 Key 要等下一次定时清扫才腾出位置。n 为零或负数表示不设上限，这也是默认值。
 
 ### 并发设计
 
@@ -92,7 +104,10 @@ Map 和堆 1:1 对应，无重复节点。
 | `Group`   | `NewGroup(threshold, window)`             | 创建按 Key 限流组               |
 | `Group`   | `Allow(key) bool`                         | 检查请求是否在限额内            |
 | `Group`   | `SetSweepBatch(n)`                        | 设置每次清扫的最大淘汰数        |
-| `Group`   | `StartSweepGoroutine(tick)`               | 启动后台清扫协程                |
+| `Group`   | `SetMaxKeys(n)`                           | 限制 Key 数，满了拒绝新 Key     |
+| `Group`   | `Delete(key)`                             | 清掉单个 Key 的计数             |
+| `Group`   | `KeysCount() int`                         | 统计当前跟踪的 Key 数           |
+| `Group`   | `StartSweepGoroutine(tick) error`         | 按正间隔启动后台清扫协程        |
 | `Group`   | `CloseSweepGoroutine()`                   | 关闭后台清扫，切回内联模式      |
 | `Limiter` | `NewLimiter(threshold)`                   | 创建单 Key 限流器（1 秒窗口）   |
 | `Limiter` | `NewLimiterWithWindow(threshold, window)` | 创建单 Key 限流器（自定义窗口） |
@@ -101,6 +116,7 @@ Map 和堆 1:1 对应，无重复节点。
 ---
 
 <!-- TEMPLATE (ZH) BEGIN: STANDARD PROJECT FOOTER -->
+<!-- VERSION 2025-11-25 03:52:28.131064 +0000 UTC -->
 
 ## 📄 许可证类型
 
@@ -157,4 +173,4 @@ MIT 许可证 - 详见 [LICENSE](LICENSE)。
 
 **祝你用这个包编程愉快！** 🎉🎉🎉
 
-<!-- TEMPLATE (ZH) END: STANDARD PROJECT FOOTER -->
+<!-- TEMPLATE (ZH) CLOSE: STANDARD PROJECT FOOTER -->
