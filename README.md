@@ -11,7 +11,7 @@
 
 # ratelimit
 
-In-process rate limits with independent request groups.
+Limit the times each key (an account, an IP) can do something within a time window, and know how much time remains before the next attempt can pass. The counts live in the RAM of one process.
 
 ---
 
@@ -25,13 +25,19 @@ In-process rate limits with independent request groups.
 
 ## Features
 
-- **Sliding Window**: Counts requests within a configurable window, precise QPS enforcement
-- **Independent Limits**: Each request name has its own rate limit
-- **Auto Eviction**: Idle keys are cleaned up to prevent unbounded RAM usage
-- **Batch Sweep**: `SetSweepBatch` caps the nodes evicted in one sweep
+- **Sliding Window**: At most N requests within each stretch of the window, with no burst at the edge of two windows
+- **Independent Limits**: Each key has its own count
+- **Known Wait**: `AllowWait` tells a rejected request how much time remains before there is room
+- **Auto Cleanup**: Expired keys are removed as requests come in, with nothing more to start
 - **Key Reset and Cap**: `Delete` drops one key's count; `SetMaxKeys` caps the tracked keys
-- **Background Sweep**: Goroutine-based sweep via `StartSweepGoroutine` / `CloseSweepGoroutine`
-- **Concurrent Access**: A mutex protects the map and heap; each limit has its own mutex
+- **Concurrent Use**: Safe to use from multiple goroutines
+
+## Scope
+
+- **One process**: The counts are not shared. With 4 processes running, a key gets 4 times the limit.
+- **Lost on restart**: A restart clears each count.
+
+When the count has to survive a restart, and when processes need to share it, keep it in a database such as Redis.
 
 ## Installation
 
@@ -41,29 +47,96 @@ go get github.com/yylego/ratelimit
 
 ## Usage
 
+### Limit Each Key
+
 ```go
 package main
 
 import (
     "fmt"
     "time"
+
     "github.com/yylego/ratelimit"
 )
 
 func main() {
-    // each request name permits 1000 requests within one second
-    gp := ratelimit.NewGroup(1000, time.Second)
-
-    // check if request is allowed
-    if gp.Allow("hot_name") {
-        fmt.Println("request accepted")
-    } else {
-        fmt.Println("rate limited")
+    // each IP can send 3 requests within one second
+    group, err := ratelimit.NewGroup(3, time.Second)
+    if err != nil {
+        panic(err)
     }
 
-    // each request name permits 100 requests within one minute
-    gp2 := ratelimit.NewGroup(100, time.Minute)
-    gp2.Allow("some_name")
+    for range 5 {
+        if group.Allow("192.0.2.1") {
+            fmt.Println("accepted")
+        } else {
+            fmt.Println("rejected")
+        }
+    }
+}
+```
+
+Keep one group for the whole program: creating a new one on each request restarts each count from zero.
+
+`NewGroup` returns an error when the threshold is not positive, and when the window is below 1ms, since that comes from a missing unit: `NewGroup(3, 60)` means 60 nanoseconds, so write `60*time.Second`.
+
+### Limit Sign-In Attempts
+
+```go
+package main
+
+import (
+    "fmt"
+    "math"
+    "time"
+
+    "github.com/yylego/ratelimit"
+)
+
+func main() {
+    // each account can be tried 3 times within 15 minutes
+    group, err := ratelimit.NewGroup(3, 15*time.Minute)
+    if err != nil {
+        panic(err)
+    }
+
+    for range 5 {
+        // ask ahead of checking the password, so concurrent guesses cannot slip through
+        if wait, ok := group.AllowWait("alice"); !ok {
+            fmt.Printf("too many attempts, come back in %.0f minutes\n", math.Ceil(wait.Minutes()))
+            continue
+        }
+        fmt.Println("check the password")
+    }
+}
+```
+
+- An accepted request takes one attempt, including a sign-in with the correct password.
+- A rejected request takes none, so trying again and again does not extend the wait.
+- The wait is as of this moment: requests that come in between can take the room first.
+- Round the wait up. In an HTTP response: `w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))`.
+- Giving back one attempt, and asking without taking one, are not provided: asking first and counting second lets concurrent guesses slip through. Choose a threshold that leaves room for correct sign-ins.
+
+### Limit One Thing
+
+Use a `Limiter` when there is just one thing to limit, such as the messages coming from one connection. It is released along with the connection.
+
+```go
+package main
+
+import (
+    "fmt"
+
+    "github.com/yylego/ratelimit"
+)
+
+func main() {
+    // 20 messages within one second; NewLimiterWithWindow takes a custom window
+    limiter, err := ratelimit.NewLimiter(20)
+    if err != nil {
+        panic(err)
+    }
+    fmt.Println(limiter.Allow())
 }
 ```
 
@@ -71,47 +144,51 @@ func main() {
 
 ### Sliding Window
 
-Each `Limiter` maintains a sorted slice of request timestamps (nanoseconds). On each `Allow()`:
+Each key keeps the time of each accepted request within the window, 8 bytes each. A key at a threshold of 1000 takes about 8 KB, and 100,000 such keys take about 800 MB, so mind the RAM usage when both the threshold and the count of keys are big.
 
-1. Find the first timestamp within the window via `sort.Search`, then trim expired entries
-2. Check if count < threshold
-3. Append current timestamp if within limit
+The time comes from the monotonic clock, so changing the system clock does not affect the limits.
 
-### Auto Eviction
+### Cleanup of Expired Keys
 
-Idle keys are evicted via min-heap. Two modes:
+A key expires once a whole window passes without a request on it, rejected ones included. Each `Allow` and `AllowWait` removes the expired keys first, so most programs have nothing to do here. Two settings are at hand when needed:
 
-- **Inline mode** (default): `Allow()` checks the heap top and removes expired nodes, up to `sweepBatch` at a time
-- **Background mode**: `StartSweepGoroutine(tick)` launches a dedicated goroutine that sweeps on a fixed tick. `Allow()` skips inline sweep in this mode. `CloseSweepGoroutine()` stops it and switches back
+- `SetSweepBatch(n)` caps the keys removed at one time, so a single request does not spend much time on a huge pile of expired keys. Zero / negative means no cap, the default.
+- `StartSweepGoroutine(tick)` moves the cleanup to a background goroutine. Use it when the RAM has to be released while no requests come in. Run `CloseSweepGoroutine()` once the group is no more in use.
 
-Each background run retains its own stop channel, so restarting sweep does not attach an old goroutine to the new run. `StartSweepGoroutine` returns an error when tick <= 0; a positive tick starts sweep, and starting an active sweep again succeeds without changing it.
+### Key Reset
 
-Map and heap are 1:1, no duplicate nodes.
+`Delete(key)` drops the key's count, so its next request counts from zero, e.g. once a password reset proves who owns the account.
 
-### Key Reset and Cap
+It drops the attempts of each source. When the key is an account, avoid a `Delete` on each sign-in: it also gives a fresh limit to someone guessing the password.
 
-`Delete(key)` drops the key's count, so its next request starts over, e.g. once a password reset proves the account owner. `SetMaxKeys(n)` caps the tracked keys: once full, a new key is rejected and existing keys keep counting. The cap never evicts old keys, since evicting would let a flood of new names push out a key under limit. In inline mode expired keys are swept before a new key is judged; in background mode they keep their slots until the next tick sweeps them. Zero or a negative n means no cap, the default.
+### Key Cap
 
-### Concurrence
+`SetMaxKeys(n)` caps the tracked keys: once the cap is reached, a new key is rejected and existing keys keep counting. Zero / negative means no cap, the default.
 
-- `Group` holds its mutex while accessing the map and heap, then releases it and calls `Limiter.Allow()`
-- Each `Limiter` uses its own `sync.Mutex` — rate checks on distinct names can run at the same time
+- The cap does not evict old keys, since evicting would let a flood of new names push out a key that is being limited.
+- The cost: when outsiders can make up keys, such as account names, a flood of them uses up the cap, and then new keys of honest users are rejected too. Put a check such as a captcha ahead of it, and choose a cap with ample room beyond the count of keys in common use.
+
+### IP as the Key
+
+Behind a reverse proxy, the remote address is the one of the proxy, and then visitors share one count. Take the address from the headers that the proxy sets, and trust these headers just when the request comes from that proxy, since outsiders can forge them.
 
 ## API
 
-| Type      | Method                                    | Description                                    |
-| --------- | ----------------------------------------- | ---------------------------------------------- |
-| `Group`   | `NewGroup(threshold, window)`             | Create independent rate limits                 |
-| `Group`   | `Allow(key) bool`                         | Check if request is within limit               |
-| `Group`   | `SetSweepBatch(n)`                        | Cap evictions in one sweep                     |
-| `Group`   | `SetMaxKeys(n)`                           | Cap tracked keys, rejecting new keys once full |
-| `Group`   | `Delete(key)`                             | Drop one key's count                           |
-| `Group`   | `KeysCount() int`                         | Count tracked keys                             |
-| `Group`   | `StartSweepGoroutine(tick) error`         | Start background sweep with a positive tick    |
-| `Group`   | `CloseSweepGoroutine()`                   | Close background sweep, switch back to inline  |
-| `Limiter` | `NewLimiter(threshold)`                   | Create a rate limit (1s window)                |
-| `Limiter` | `NewLimiterWithWindow(threshold, window)` | Create a rate limit (custom window)            |
-| `Limiter` | `Allow() bool`                            | Check if request is within limit               |
+| Type      | Function                                                    | Description                                           |
+| --------- | ----------------------------------------------------------- | ----------------------------------------------------- |
+| `Group`   | `NewGroup(threshold, window) (*Group, error)`               | Create a group where each key has its own limit       |
+| `Group`   | `Allow(key) bool`                                           | Check if the key has room, and take one when it has   |
+| `Group`   | `AllowWait(key) (time.Duration, bool)`                      | `Allow`, with the wait when rejected                  |
+| `Group`   | `Delete(key)`                                               | Drop one key's count                                  |
+| `Group`   | `SetMaxKeys(n)`                                             | Cap tracked keys, rejecting new keys once reached     |
+| `Group`   | `SetSweepBatch(n)`                                          | Cap the expired keys removed at one time              |
+| `Group`   | `StartSweepGoroutine(tick) error`                           | Remove expired keys in a background goroutine         |
+| `Group`   | `CloseSweepGoroutine()`                                     | Close that goroutine                                  |
+| `Group`   | `KeysCount() int`                                           | Count tracked keys, with expired ones not yet removed |
+| `Limiter` | `NewLimiter(threshold) (*Limiter, error)`                   | Create one limit with a 1-second window               |
+| `Limiter` | `NewLimiterWithWindow(threshold, window) (*Limiter, error)` | Create one limit with a custom window                 |
+| `Limiter` | `Allow() bool`                                              | Check if there is room, and take one when there is    |
+| `Limiter` | `AllowWait() (time.Duration, bool)`                         | `Allow`, with the wait when rejected                  |
 
 ---
 
@@ -148,11 +225,11 @@ New code contributions, follow this process:
 2. **Clone**: Clone the forked project (`git clone https://github.com/yourname/repo-name.git`).
 3. **Navigate**: Navigate to the cloned project (`cd repo-name`)
 4. **Branch**: Create a feature branch (`git checkout -b feature/xxx`).
-5. **Code**: Implement the changes with comprehensive tests
+5. **Code**: Implement the changes, with tests on the main use cases
 6. **Testing**: (Golang project) Ensure tests pass (`go test ./...`) and follow Go code style conventions
 7. **Documentation**: Update documentation to support client-facing changes
 8. **Stage**: Stage changes (`git add .`)
-9. **Commit**: Commit changes (`git commit -m "Add feature xxx"`) ensuring backward compatible code
+9. **Commit**: Commit changes (`git commit -m "Add feature xxx"`)
 10. **Push**: Push to the branch (`git push origin feature/xxx`).
 11. **PR**: Open a merge request on GitHub (on the GitHub webpage) with detailed description.
 
